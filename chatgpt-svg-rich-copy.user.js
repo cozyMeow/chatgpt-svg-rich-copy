@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         ChatGPT 富文本与 SVG 图表增强复制 (PicGo 图床版)
 // @namespace    https://github.com/cozyMeow/chatgpt-svg-rich-copy
-// @version      3.1.0
-// @description  修复 ChatGPT 复制丢失 DIL SVG 图表、内联 SVG 与 Canvas 的问题；支持外链图片自动转存本机 PicGo 3.x 图床 + 10MB SHA-256 持久化去重缓存，一键复制纯净 Obsidian Markdown（零 Base64、秒开不卡），同时支持富文本复制、单图上传/复制 PNG/SVG 与导出独立 HTML。
+// @version      3.2.0
+// @description  修复 ChatGPT 复制丢失 DIL SVG 图表、内联 SVG 与 Canvas 的问题；支持单条/全部对话一键复制为纯净 Obsidian Markdown（直连本机 PicGo 3.x 图床 + 10MB SHA-256 持久化去重缓存 + 外链图片转存），同时支持富文本复制、单图上传/复制 PNG/SVG 与导出独立 HTML。
 // @author       Henry
 // @license      MIT
 // @homepageURL  https://github.com/cozyMeow/chatgpt-svg-rich-copy
@@ -268,6 +268,27 @@
       .${NS}-chart-tools .${NS}-btn[data-failed] {
         opacity: 1;
       }
+    }
+
+    .${NS}-floating {
+      position: fixed;
+      inset-block-start: 60px;
+      inset-inline-end: 18px;
+      z-index: 9990;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+
+    .${NS}-floating .${NS}-btn {
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.12);
+      backdrop-filter: blur(8px);
+    }
+
+    .${NS}-floating .${NS}-tip {
+      inset-block-end: auto;
+      inset-block-start: calc(100% + 6px);
     }
 
     @media (prefers-reduced-motion: reduce) {
@@ -1051,9 +1072,73 @@
     return wrap;
   }
 
+  async function buildAllConversationMarkdown(onProgress) {
+    const turns = findAllConversationTurns();
+    if (turns.length === 0) {
+      throw new Error('当前页面未检测到对话内容');
+    }
+
+    const title = (document.title || 'ChatGPT 对话').replace(/\s*[-–—]\s*ChatGPT\s*$/i, '').trim() || 'ChatGPT 对话';
+    const sections = [`# ${title}\n\n> 来源：${location.href}`];
+    let totalUploaded = 0;
+
+    for (let i = 0; i < turns.length; i++) {
+      const { role, el } = turns[i];
+      if (typeof onProgress === 'function') {
+        onProgress(i + 1, turns.length);
+      }
+
+      if (role === 'user') {
+        const { clone, uploadedCount } = await prepareCleanClone(el, {
+          usePicGo: true,
+          allowBase64Fallback: true,
+        });
+        totalUploaded += uploadedCount;
+        const md = cloneToCleanMarkdown(clone) || el.innerText.trim();
+        if (md) {
+          sections.push(`## 🧑 User\n\n${md}`);
+        }
+      } else {
+        const { clone, uploadedCount } = await prepareCleanClone(el, {
+          usePicGo: true,
+          allowBase64Fallback: false,
+        });
+        totalUploaded += uploadedCount;
+        const md = cloneToCleanMarkdown(clone);
+        if (md) {
+          sections.push(`## 🤖 ChatGPT\n\n${md}`);
+        }
+      }
+    }
+
+    return {
+      markdown: sections.join('\n\n---\n\n'),
+      turnCount: turns.length,
+      totalUploaded,
+    };
+  }
+
   async function handleCommand(button, target, command) {
     const originalText = button.textContent;
     try {
+      if (command === '--cgpt-copy-all-md') {
+        const { markdown, turnCount, totalUploaded } = await buildAllConversationMarkdown(
+          (idx, total) => {
+            button.textContent = `⏳ 正在处理 ${idx}/${total}...`;
+          }
+        );
+        await writeTextClipboard(markdown);
+        button.textContent = originalText;
+        report(
+          button,
+          true,
+          totalUploaded > 0
+            ? `已复制 ${turnCount} 条对话（含 ${totalUploaded} 图）`
+            : `已复制全部 ${turnCount} 条对话`
+        );
+        return;
+      }
+
       if (command === '--cgpt-copy-md-picgo') {
         button.textContent = '⏳ 上传图床中...';
         const { clone, uploadedCount } = await prepareCleanClone(target, {
@@ -1242,8 +1327,98 @@ ${html}
     });
   }
 
+  function findAllConversationTurns() {
+    const raw = [
+      ...document.querySelectorAll(
+        '[data-chatgpt-user-message], [data-message-author-role="user"], [data-turn="user"], [data-chatgpt-assistant-response], [data-message-author-role="assistant"], [data-turn="assistant"]'
+      ),
+    ];
+
+    // 兜底：部分新版 DIL 页面用户消息仅带 data-conversation-role="user" 标记
+    document.querySelectorAll('[data-conversation-role="user"]').forEach((marker) => {
+      const container = marker.closest('[data-turn-key]') || marker.parentElement;
+      if (container && !raw.includes(container)) {
+        raw.push(container);
+      }
+    });
+
+    // 按 DOM 文档顺序排序并去重嵌套节点
+    raw.sort((a, b) => {
+      if (a === b) return 0;
+      const pos = a.compareDocumentPosition(b);
+      return pos & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
+    });
+
+    const deduped = raw.filter((el, idx, arr) => {
+      if (arr.indexOf(el) !== idx) return false;
+      return !raw.some((other) => other !== el && other.contains(el));
+    });
+
+    return deduped
+      .map((el) => {
+        const isAssistant =
+          el.matches('[data-chatgpt-assistant-response], [data-message-author-role="assistant"], [data-turn="assistant"]') ||
+          Boolean(el.querySelector('[data-chatgpt-assistant-response], [data-dil-response]'));
+        return { role: isAssistant ? 'assistant' : 'user', el };
+      })
+      .filter(({ el }) => el.innerText.trim().length > 0 || findChartsIn(el).length > 0);
+  }
+
+  function ensureFloatingToolbar() {
+    const existing = document.getElementById(`${NS}-floating-bar`);
+    const turns = findAllConversationTurns();
+    if (turns.length === 0) {
+      if (existing) existing.style.display = 'none';
+      return;
+    }
+
+    if (existing) {
+      existing.style.display = 'inline-flex';
+      const btn = existing.querySelector('button[command="--cgpt-copy-all-md"]');
+      if (btn && !btn.textContent.startsWith('⏳')) {
+        const desired = `📚 复制全部对话 (${turns.length})`;
+        if (btn.textContent !== desired) btn.textContent = desired;
+      }
+      return;
+    }
+
+    const bar = document.createElement('div');
+    bar.id = `${NS}-floating-bar`;
+    bar.className = `${NS}-floating`;
+    bar.setAttribute('data-markdown-copy', 'exclude');
+
+    const rootId = ensureId(document.body);
+    bar.append(
+      createActionButton({
+        command: '--cgpt-copy-all-md',
+        targetId: rootId,
+        text: `📚 复制全部对话 (${turns.length})`,
+        ariaLabel: '复制当前页面的全部对话为 Obsidian Markdown',
+      })
+    );
+
+    document.body.appendChild(bar);
+  }
+
+  if (typeof GM_registerMenuCommand === 'function') {
+    GM_registerMenuCommand('复制全部对话为 Obsidian Markdown', async () => {
+      try {
+        const { markdown, turnCount, totalUploaded } = await buildAllConversationMarkdown();
+        await writeTextClipboard(markdown);
+        window.alert(
+          totalUploaded > 0
+            ? `已复制全部 ${turnCount} 条对话（含 ${totalUploaded} 张图床图片）！`
+            : `已复制全部 ${turnCount} 条对话！`
+        );
+      } catch (err) {
+        window.alert(`复制全部对话失败：${err?.message || err}`);
+      }
+    });
+  }
+
   function enhanceMessages() {
     ensureStyles();
+    ensureFloatingToolbar();
     const messages = findAssistantMessages();
 
     for (const msg of messages) {
